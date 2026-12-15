@@ -254,7 +254,11 @@ app.use('*', (req, res) => {
 app.use(errorHandler);
 
 startEmailListener();
-connectToWhatsApp();
+// בוט הוואצפ (גשר מייל→וואצפ) כבוי כברירת מחדל: הוא סימן את החשבון "מחובר" כל היום
+// (markOnlineOnConnect + heartbeat 'available'). להפעלה: WA_BOT_ENABLED=true
+if (process.env.WA_BOT_ENABLED === 'true') {
+    connectToWhatsApp();
+}
 // חיבור WhatsApp Monitor (נפרד) — אפשר לכבות עם WA_MONITOR_ENABLED=false
 if (process.env.WA_MONITOR_ENABLED !== 'false') {
     connectMonitor();

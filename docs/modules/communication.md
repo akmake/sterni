@@ -15,7 +15,7 @@
 - Page: `client/src/pages/WhatsAppPage.jsx`
 - Server service: `server/services/whatsappService.js` (Baileys)
 - Credentials stored in: `server/auth_info_baileys/`, `server/credentials/`
-- Starts automatically on boot via `connectToWhatsApp()`
+- **כבוי כברירת מחדל (2026-12):** `connectToWhatsApp()` רץ ב-boot רק אם `WA_BOT_ENABLED=true`. הבוט כבר לא בשימוש, והוא סימן את החשבון "מחובר" כל היום (`markOnlineOnConnect: true` + heartbeat ששולח `available`). כשהוא כבוי, גשר המייל→וואצפ ב-`emailListener.js` מדלג (`isConnected()` = false), ו-`chatController` לא שולח וואצפ.
 - Note: WhatsApp session is persistent — credentials must exist in production
 
 ### WhatsApp Monitor (mirror panel) — "וואצפ ווב" פנימי
@@ -33,7 +33,7 @@
 - Auth session: `server/auth_info_monitor/` (נפרד מ-`auth_info_baileys/`) — gitignored
 - Media: `server/storage/wa-monitor/` — מחוץ ל-`/uploads` הפומבי, מוגש רק דרך `GET /api/whatsapp-monitor/media/:messageId` (admin) — gitignored
 - מה עושה: ממשכפל את ההתכתבויות של **חשבון הוואצפ שלך** (שני הכיוונים: `emitOwnEvents: true`) + מושך היסטוריה (`syncFullHistory: true`), שומר ב-DB, ומציג פאנל בסגנון וואצפ ווב עם תמונות/וידאו/הקלטות ועדכון חי.
-- אתחול: עולה ב-boot ב-`app.js` (אחרי `connectToWhatsApp()`), ניתן לכבות עם `WA_MONITOR_ENABLED=false`
+- אתחול: עולה ב-boot ב-`app.js`, ניתן לכבות עם `WA_MONITOR_ENABLED=false`. מוגדר `markOnlineOnConnect: false` ולא שולח presence — לא אמור לסמן את החשבון "מחובר"
 - **LID:** מאז Baileys v7 / וואצפ 2025 הרבה שיחות אישיות מגיעות כ-`...@lid` ולא כ-`@s.whatsapp.net`. השירות ממפה LID→טלפון (`key.remoteJidAlt` / `signalRepository.lidMapping`) ושומר תחת ה-jid הטלפוני; שיחה שנשמרה כ-LID ממוזגת אוטומטית כשהמיפוי מתגלה (`mergeLidChat`). (עד התיקון ב-2026-11 כל הודעות ה-LID נזרקו — זה היה הבאג "לא מציג הודעות".)
 - תוכן: `normalizeMessageContent` פותח ephemeral / view-once / document-with-caption / edited. נתמכים טקסט, תמונה, וידאו (כולל ptv), שמע (הקלטה `isVoiceNote` / קובץ), מסמך, מדבקה, מיקום, איש קשר, סקר. עריכה (`protocolMessage` 14) שומרת `originalText`; מחיקה לכולם (0) מסמנת `deleted` ושומרת את התוכן; ריאקציות נשמרות על ההודעה.
 - מדיה: מורדת אוטומטית בהודעות חיות (`messages.upsert` — notify + append, עד 100MB) עם `reuploadRequest: sock.updateMediaMessage`. להיסטוריה נשמר `raw` → הורדה לפי דרישה (`POST /media/:id/fetch` בפאנל, או אוטומטית בעמוד הצופה).

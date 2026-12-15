@@ -21,7 +21,10 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
+import androidx.core.view.WindowCompat
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
@@ -53,6 +56,31 @@ private val HE_NUMS = arrayOf(
 private fun toHebNum(n: Int) = if (n in 1 until HE_NUMS.size) HE_NUMS[n] else n.toString()
 
 private fun studyFontKey(studyKey: String) = "font_$studyKey"
+
+/** Night mode for the study reader: black background, white text. Local pref (not synced). */
+private const val NIGHT_MODE_KEY = "study_night_mode"
+
+private data class ReaderColors(
+    val bg: Color,
+    val text: Color,
+    val accent: Color,
+    val muted: Color,
+    val track: Color,
+    val marker: Color,
+    val fabBg: Color,
+)
+
+private val DayReaderColors = ReaderColors(
+    bg = Color(0xFFFDFBF7), text = Color.Black, accent = Primary, muted = Muted,
+    track = Color(0xFFE5E7EB), marker = Color.Black.copy(alpha = 0.15f), fabBg = Color.White.copy(alpha = 0.95f)
+)
+
+private val NightReaderColors = ReaderColors(
+    bg = Color.Black, text = Color.White, accent = Color(0xFF2DD4BF), muted = Color(0xFFA1A1AA),
+    track = Color(0xFF27272A), marker = Color.White.copy(alpha = 0.2f), fabBg = Color(0xFF1C1C1E)
+)
+
+private val LocalReaderColors = staticCompositionLocalOf { DayReaderColors }
 
 @Composable
 fun StudyDetailScreen(
@@ -101,6 +129,26 @@ fun StudyDetailScreen(
     val connected = remember {
         context.getSharedPreferences("ShnayimPrefs", Context.MODE_PRIVATE)
             .getBoolean("shnayim_mikra_connected", true)
+    }
+
+    var nightMode by remember { mutableStateOf(prefs.getBoolean(NIGHT_MODE_KEY, false)) }
+    val rc = if (nightMode) NightReaderColors else DayReaderColors
+    val systemDark = isSystemInDarkTheme()
+    val view = LocalView.current
+    DisposableEffect(nightMode) {
+        val window = (view.context as? android.app.Activity)?.window
+        if (window != null) {
+            val ctrl = WindowCompat.getInsetsController(window, view)
+            ctrl.isAppearanceLightStatusBars = !nightMode
+            ctrl.isAppearanceLightNavigationBars = !nightMode
+        }
+        onDispose {
+            if (window != null) {
+                val ctrl = WindowCompat.getInsetsController(window, view)
+                ctrl.isAppearanceLightStatusBars = !systemDark
+                ctrl.isAppearanceLightNavigationBars = !systemDark
+            }
+        }
     }
 
     var showCustomChaptersDialog by remember { mutableStateOf(false) }
@@ -249,9 +297,10 @@ fun StudyDetailScreen(
         }
     }
 
+    CompositionLocalProvider(LocalReaderColors provides rc) {
     Scaffold(
         topBar = {
-            Surface(shadowElevation = 0.dp, color = Color(0xFFFDFBF7)) {
+            Surface(shadowElevation = 0.dp, color = rc.bg) {
                 Column {
                     Spacer(Modifier.statusBarsPadding())
                     Row(
@@ -262,7 +311,7 @@ fun StudyDetailScreen(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         IconButton(onClick = onBack) {
-                            Icon(Icons.Default.ArrowForward, contentDescription = "Back", tint = Primary)
+                            Icon(Icons.Default.ArrowForward, contentDescription = "Back", tint = rc.accent)
                         }
                         Text(
                             text = if (state.isRangeMode) "${title} (רצף)" else title,
@@ -294,28 +343,38 @@ fun StudyDetailScreen(
                             textAlign = TextAlign.Center,
                             fontSize = 19.sp,
                             fontWeight = FontWeight.Bold,
-                            color = Primary,
+                            color = rc.accent,
                             maxLines = 1,
                             fontFamily = SblHebrew
                         )
+                        IconButton(onClick = {
+                            nightMode = !nightMode
+                            prefs.edit().putBoolean(NIGHT_MODE_KEY, nightMode).apply()
+                        }) {
+                            Icon(
+                                if (nightMode) Icons.Default.LightMode else Icons.Default.DarkMode,
+                                contentDescription = if (nightMode) "מצב יום" else "מצב לילה",
+                                tint = rc.accent
+                            )
+                        }
                         IconButton(onClick = { showSettingsDialog = true }) {
-                            Icon(Icons.Default.Settings, contentDescription = "Settings", tint = Primary)
+                            Icon(Icons.Default.Settings, contentDescription = "Settings", tint = rc.accent)
                         }
                     }
                 }
             }
         },
-        containerColor = Color(0xFFFDFBF7),
+        containerColor = rc.bg,
         floatingActionButton = {
             Button(
                 onClick = { autoScrolling = !autoScrolling },
                 colors = ButtonDefaults.buttonColors(
-                    containerColor = Color.White.copy(alpha = 0.95f),
-                    contentColor = Primary
+                    containerColor = rc.fabBg,
+                    contentColor = rc.accent
                 ),
                 elevation = ButtonDefaults.buttonElevation(defaultElevation = 6.dp),
                 shape = RoundedCornerShape(24.dp),
-                border = androidx.compose.foundation.BorderStroke(1.dp, Primary.copy(alpha = 0.1f)),
+                border = androidx.compose.foundation.BorderStroke(1.dp, rc.accent.copy(alpha = if (nightMode) 0.3f else 0.1f)),
                 modifier = Modifier
                     .height(48.dp)
                     .padding(bottom = 16.dp)
@@ -338,14 +397,14 @@ fun StudyDetailScreen(
         Box(modifier = Modifier.padding(innerPadding).fillMaxSize()) {
             when {
                 state.loading -> Box(Modifier.fillMaxSize(), Alignment.Center) {
-                    CircularProgressIndicator(color = Primary)
+                    CircularProgressIndicator(color = rc.accent)
                 }
                 state.error != null -> Column(
                     Modifier.fillMaxSize().padding(32.dp),
                     Arrangement.Center,
                     Alignment.CenterHorizontally
                 ) {
-                    Text(state.error!!, color = Muted, fontSize = 16.sp, textAlign = TextAlign.Center)
+                    Text(state.error!!, color = rc.muted, fontSize = 16.sp, textAlign = TextAlign.Center)
                     Spacer(Modifier.height(16.dp))
                     Button(onClick = { viewModel.load(studyKey, date, label) }) { Text("Try again") }
                 }
@@ -364,7 +423,7 @@ fun StudyDetailScreen(
                                         .absolutePadding(left = 12.dp, right = 16.dp, bottom = 20.dp),
                                     textAlign = TextAlign.Center,
                                     fontSize = 14.sp,
-                                    color = Primary.copy(alpha = 0.7f),
+                                    color = rc.accent.copy(alpha = 0.7f),
                                     fontFamily = SblHebrew
                                 )
                             }
@@ -391,6 +450,7 @@ fun StudyDetailScreen(
             }
         }
     }
+    }
 }
 
 @Composable
@@ -399,6 +459,7 @@ private fun StudyProgressBar(
     listState: LazyListState,
     modifier: Modifier = Modifier
 ) {
+    val rc = LocalReaderColors.current
     val total = sections.size
     val progress by remember {
         derivedStateOf {
@@ -418,13 +479,13 @@ private fun StudyProgressBar(
         modifier = modifier
             .fillMaxWidth()
             .height(5.dp)
-            .background(Color(0xFFE5E7EB))
+            .background(rc.track)
     ) {
-        drawRect(color = Primary, size = size.copy(width = size.width * progress))
+        drawRect(color = rc.accent, size = size.copy(width = size.width * progress))
         markers.forEach { markerProgress ->
             val x = size.width * markerProgress
             drawLine(
-                color = Color.Black.copy(alpha = 0.15f),
+                color = rc.marker,
                 start = Offset(x, 0f),
                 end = Offset(x, size.height),
                 strokeWidth = 1.5.dp.toPx()
@@ -453,13 +514,14 @@ private fun SectionRow(
 
 @Composable
 private fun HeaderRow(section: Section, fontSize: Int) {
+    val rc = LocalReaderColors.current
     if (section.isAliyahHeader) {
         Row(
             modifier = Modifier.fillMaxWidth().padding(top = 28.dp, bottom = 12.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.Center
         ) {
-            Box(modifier = Modifier.weight(1f).height(1.dp).background(Primary.copy(alpha = 0.15f)))
+            Box(modifier = Modifier.weight(1f).height(1.dp).background(rc.accent.copy(alpha = 0.25f)))
             Text(
                 text = section.he ?: "",
                 modifier = Modifier.padding(horizontal = 16.dp),
@@ -467,10 +529,10 @@ private fun HeaderRow(section: Section, fontSize: Int) {
                 fontSize = 20.sp,
                 fontWeight = FontWeight.Bold,
                 fontFamily = SblHebrew,
-                color = Primary,
+                color = rc.accent,
                 style = LocalTextStyle.current.copy(textDirection = TextDirection.Rtl)
             )
-            Box(modifier = Modifier.weight(1f).height(1.dp).background(Primary.copy(alpha = 0.15f)))
+            Box(modifier = Modifier.weight(1f).height(1.dp).background(rc.accent.copy(alpha = 0.25f)))
         }
     } else {
         Text(
@@ -480,7 +542,7 @@ private fun HeaderRow(section: Section, fontSize: Int) {
             fontSize = 30.sp,
             fontWeight = FontWeight.Bold,
             fontFamily = SblHebrew,
-            color = Primary,
+            color = rc.accent,
             style = LocalTextStyle.current.copy(textDirection = TextDirection.Rtl)
         )
     }
@@ -488,9 +550,10 @@ private fun HeaderRow(section: Section, fontSize: Int) {
 
 @Composable
 private fun HalachaRow(section: Section, fontSize: Int) {
+    val rc = LocalReaderColors.current
     val ordinal = (section.ordinal ?: "") + "\u00A0"
     val annotated = buildAnnotatedString {
-        withStyle(SpanStyle(color = Primary, fontWeight = FontWeight.Bold, fontSize = (fontSize + 6).sp)) {
+        withStyle(SpanStyle(color = rc.accent, fontWeight = FontWeight.Bold, fontSize = (fontSize + 6).sp)) {
             append(ordinal)
         }
         append(section.he ?: "")
@@ -500,7 +563,7 @@ private fun HalachaRow(section: Section, fontSize: Int) {
         modifier = Modifier.fillMaxWidth().padding(bottom = 24.dp),
         fontSize = fontSize.sp,
         fontFamily = SblHebrew,
-        color = Color.Black,
+        color = rc.text,
         lineHeight = (fontSize * 1.8f).sp,
         textAlign = TextAlign.Justify,
         style = LocalTextStyle.current.copy(textDirection = TextDirection.Rtl)
@@ -516,6 +579,7 @@ private fun VerseRow(
     fontSize: Int,
     rashiFontSizeOverride: Int? = null
 ) {
+    val rc = LocalReaderColors.current
     val hasRashi = !section.rashi.isNullOrEmpty()
     val he = section.he ?: ""
     val en = section.en ?: ""
@@ -525,24 +589,24 @@ private fun VerseRow(
         if (isShnayim && connected) {
             val annotated = buildAnnotatedString {
                 if (showPrefix) {
-                    withStyle(SpanStyle(color = Primary, fontWeight = FontWeight.Bold, fontSize = (fontSize - 1).sp)) {
+                    withStyle(SpanStyle(color = rc.accent, fontWeight = FontWeight.Bold, fontSize = (fontSize - 1).sp)) {
                         append(toHebNum(section.verseNum!!)); append("\u00A0")
                     }
                 }
                 append("$he ")
                 if (showPrefix) {
-                    withStyle(SpanStyle(color = Primary, fontWeight = FontWeight.Bold, fontSize = (fontSize - 1).sp)) {
+                    withStyle(SpanStyle(color = rc.accent, fontWeight = FontWeight.Bold, fontSize = (fontSize - 1).sp)) {
                         append(toHebNum(section.verseNum!!)); append("\u00A0")
                     }
                 }
                 append(he)
-                if (en.isNotEmpty()) { append(" "); withStyle(SpanStyle(color = Muted)) { append(en) } }
+                if (en.isNotEmpty()) { append(" "); withStyle(SpanStyle(color = rc.muted)) { append(en) } }
             }
             Text(
                 text = annotated,
                 fontSize = fontSize.sp,
                 fontFamily = SblHebrew,
-                color = Color.Black,
+                color = rc.text,
                 lineHeight = (fontSize * 1.8f).sp,
                 textAlign = TextAlign.Justify,
                 modifier = Modifier.fillMaxWidth(),
@@ -551,7 +615,7 @@ private fun VerseRow(
         } else {
             val annotated = buildAnnotatedString {
                 if (showPrefix) {
-                    withStyle(SpanStyle(color = Primary, fontWeight = FontWeight.Bold, fontSize = (fontSize - 1).sp)) {
+                    withStyle(SpanStyle(color = rc.accent, fontWeight = FontWeight.Bold, fontSize = (fontSize - 1).sp)) {
                         append(toHebNum(section.verseNum!!))
                     }
                     append(" ")
@@ -562,7 +626,7 @@ private fun VerseRow(
                 text = annotated,
                 fontSize = fontSize.sp,
                 fontFamily = SblHebrew,
-                color = Color.Black,
+                color = rc.text,
                 lineHeight = (fontSize * 2f).sp,
                 textAlign = TextAlign.Justify,
                 modifier = Modifier.fillMaxWidth(),
@@ -573,13 +637,13 @@ private fun VerseRow(
                     text = he,
                     fontSize = fontSize.sp,
                     fontFamily = SblHebrew,
-                    color = Color.Black,
+                    color = rc.text,
                     lineHeight = (fontSize * 1.8f).sp,
                     textAlign = TextAlign.Justify,
                     modifier = Modifier.fillMaxWidth(),
                     style = LocalTextStyle.current.copy(textDirection = TextDirection.Rtl)
                 )
-                Text(en, fontSize = maxOf(14, fontSize - 3).sp, color = Muted, lineHeight = (maxOf(14, fontSize - 3) * 1.3f).sp, modifier = Modifier.fillMaxWidth())
+                Text(en, fontSize = maxOf(14, fontSize - 3).sp, color = rc.muted, lineHeight = (maxOf(14, fontSize - 3) * 1.3f).sp, modifier = Modifier.fillMaxWidth())
             }
         }
         if (hasRashi) RashiBlock(section.rashi!!, rashiFontSizeOverride ?: fontSize)
@@ -588,12 +652,13 @@ private fun VerseRow(
 
 @Composable
 private fun RashiBlock(rashiList: List<Section.RashiItem>, fontSize: Int) {
+    val rc = LocalReaderColors.current
     val rashiSize = maxOf(14, fontSize - 3)
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .padding(top = 10.dp, bottom = 4.dp)
-            .background(color = Amber.copy(alpha = 0.04f), shape = RoundedCornerShape(topEnd = 8.dp, bottomEnd = 8.dp))
+            .background(color = Amber.copy(alpha = if (rc === NightReaderColors) 0.10f else 0.04f), shape = RoundedCornerShape(topEnd = 8.dp, bottomEnd = 8.dp))
             .height(IntrinsicSize.Min)
     ) {
         Box(modifier = Modifier.width(3.dp).fillMaxHeight().background(Amber.copy(alpha = 0.55f)))
@@ -605,7 +670,7 @@ private fun RashiBlock(rashiList: List<Section.RashiItem>, fontSize: Int) {
                         text = item.he,
                         fontSize = rashiSize.sp,
                         fontFamily = SblHebrew,
-                        color = Color.Black.copy(alpha = 0.85f),
+                        color = rc.text.copy(alpha = 0.85f),
                         lineHeight = (rashiSize * 1.7f).sp,
                         modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
                         style = LocalTextStyle.current.copy(textDirection = TextDirection.Rtl)

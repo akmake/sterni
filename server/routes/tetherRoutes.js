@@ -1,4 +1,5 @@
 import express from 'express';
+import mongoose from 'mongoose';
 import bcrypt from 'bcrypt';
 import jwt from 'jsonwebtoken';
 import crypto from 'crypto';
@@ -99,7 +100,7 @@ router.post('/auth/login', async (req, res) => {
     const { email, password } = req.body;
     if (!email || !password) return res.status(400).json({ message: 'אימייל וסיסמה חובה' });
 
-    const admin = await TetherAdmin.findOne({ email: email.toLowerCase(), active: true });
+    const admin = await TetherAdmin.findOne({ email: String(email).trim().toLowerCase(), active: true });
     if (!admin) return res.status(401).json({ message: 'אימייל או סיסמה שגויים' });
 
     const valid = await bcrypt.compare(password, admin.passwordHash);
@@ -377,7 +378,7 @@ const formatApproval = (r) => ({
 
 const formatCommunity = (c, deviceCount = 0) => ({
   id: c._id.toString(),
-  adminId: c.adminId.toString(),
+  adminId: c.adminId?.toString() ?? null,
   name: c.name,
   code: c.code,
   policy: c.policy,
@@ -1012,11 +1013,23 @@ router.delete('/admin/communities/:id', requireTetherAuth, async (req, res) => {
 });
 
 
+const isObjectId = (id) => typeof id === 'string' && mongoose.Types.ObjectId.isValid(id);
+
 router.get('/admin/members', requireTetherAuth, async (req, res) => {
   try {
     if (req.admin.role !== 'superadmin') return res.status(403).json({ message: 'גישה אסורה' });
-    const admins = await TetherAdmin.find({}, 'name email role active createdAt');
-    res.json(admins.map(formatAdmin));
+    const [admins, communities] = await Promise.all([
+      TetherAdmin.find({}, 'name email role active createdAt').sort({ createdAt: 1 }),
+      Community.find({ active: true }).select('_id name adminId')
+    ]);
+    // Each admin carries the active communities it manages, so the screen can show who owns what.
+    const owned = {};
+    for (const c of communities) {
+      const key = c.adminId?.toString();
+      if (!key) continue;
+      (owned[key] ||= []).push({ id: c._id.toString(), name: c.name });
+    }
+    res.json(admins.map((a) => ({ ...formatAdmin(a), communities: owned[a._id.toString()] || [] })));
   } catch (e) {
     res.status(500).json({ message: e.message });
   }
@@ -1033,7 +1046,7 @@ router.post('/admin/members/invite', requireTetherAuth, async (req, res) => {
     }
     const normalizedEmail = email.trim().toLowerCase();
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalizedEmail) ||
-        (communityId != null && typeof communityId !== 'string')) {
+        (communityId && !isObjectId(communityId))) {
       return res.status(400).json({ message: 'אימייל או מזהה קהילה לא תקינים' });
     }
     if (await TetherAdmin.exists({ email: normalizedEmail })) {
@@ -1072,7 +1085,9 @@ router.put('/admin/communities/:id/manager', requireTetherAuth, async (req, res)
   try {
     if (!isSuperAdmin(req.admin)) return res.status(403).json({ message: 'גישה אסורה' });
     const { adminId } = req.body;
-    if (typeof adminId !== 'string') return res.status(400).json({ message: 'מזהה מנהל חובה' });
+    if (!isObjectId(adminId) || !isObjectId(req.params.id)) {
+      return res.status(400).json({ message: 'מזהה מנהל או קהילה לא תקין' });
+    }
     const manager = await TetherAdmin.findOne({ _id: adminId, active: true });
     if (!manager) return res.status(404).json({ message: 'מנהל פעיל לא נמצא' });
     const community = await Community.findOneAndUpdate(
@@ -1086,10 +1101,25 @@ router.put('/admin/communities/:id/manager', requireTetherAuth, async (req, res)
 router.delete('/admin/members/:id', requireTetherAuth, async (req, res) => {
   try {
     if (req.admin.role !== 'superadmin') return res.status(403).json({ message: 'גישה אסורה' });
+    if (!isObjectId(req.params.id)) return res.status(400).json({ message: 'מזהה מנהל לא תקין' });
+    if (String(req.admin._id) === req.params.id) {
+      return res.status(400).json({ message: 'לא ניתן למחוק את החשבון שאיתו אתה מחובר' });
+    }
     const member = await TetherAdmin.findById(req.params.id);
     if (!member) return res.status(404).json({ message: 'מנהל לא נמצא' });
-    if (member.role === 'superadmin') return res.status(403).json({ message: 'לא ניתן לבטל גישת מנהל־על במסך זה' });
-    await TetherAdmin.findByIdAndUpdate(req.params.id, { $set: { active: false }, $inc: { tokenVersion: 1 } });
+
+    // Deleting a manager must never leave live communities without one.
+    const owned = await Community.find({ adminId: member._id, active: true }).select('name');
+    if (owned.length) {
+      return res.status(409).json({
+        message: `המנהל משויך לקהילות: ${owned.map((c) => c.name).join(', ')}. יש להעביר אותן למנהל אחר לפני המחיקה`,
+        communities: owned.map((c) => ({ id: c._id.toString(), name: c.name }))
+      });
+    }
+    // Deleted communities keep a valid owner reference.
+    await Community.updateMany({ adminId: member._id }, { $set: { adminId: req.admin._id } });
+    // A real delete: the email becomes free again, and requireTetherAuth rejects the old tokens at once.
+    await TetherAdmin.deleteOne({ _id: member._id });
     res.json({ success: true });
   } catch (e) {
     res.status(500).json({ message: e.message });

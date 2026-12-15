@@ -65,6 +65,7 @@ Full-stack event management + household + finance platform.
 | Android maamar PDF extraction | `docs/modules/android-article-extraction.md` |
 | Android PDF library & reader | `docs/modules/android-pdf-library.md` |
 | Tether MDM module | use `/tether` skill |
+| Tether admin accounts / community managers | `docs/modules/tether.md` |
 
 ## Tether MDM Module (summary)
 

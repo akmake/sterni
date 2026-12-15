@@ -233,6 +233,16 @@ Message shape: `{ id, direction:'in'|'out', from, timestamp, type, text, quotedT
 | GET | `/study/day?date=YYYY-MM-DD&diaspora=true&timezone=...` | Returns daily study tracks (Chumash with Rashi, Rambam 1/3 chapters with Siyumim, book introductions and mitzvot list, Tanya, Sefer HaMitzvot, Shnayim Mikra, Tehillim). Supports Chabad Chitas transition on Simchat Torah (completing Vezot Haberakhah and starting Bereshit) for Israel (22 Tishrei) and Diaspora (23 Tishrei). Tanya daily range resolves transitions across all 5 Tanya sections (including single-depth parts like Chinukh Katan and final-chapter conclusions) and leverages local disk cache. |
 | GET | `/study/tehillim-chapters?chapters=...` | Returns chapters for personal Tehillim reader |
 
+### Tether — admin accounts (Tether JWT, superadmin only)
+Separate auth (`Authorization: Bearer <tetherToken>`), not the main app session. Used by `client/src/pages/tether/AdminsTab.jsx` and the ManagerApk `AdminApiService.kt`. Details: `docs/modules/tether.md`.
+
+| Method | Path | Description |
+|--------|------|-------------|
+| GET | `/tether/admin/members` | All Tether admins (oldest first), each with `communities: [{id, name}]` — the active communities it manages |
+| POST | `/tether/admin/members/invite` | `{ name, email, password (≥8), communityId? }` — creates an `admin`; `communityId` optional, replaces that community's manager |
+| PUT | `/tether/admin/communities/:id/manager` | `{ adminId }` — move a community (devices, code, policy kept) to another active admin |
+| DELETE | `/tether/admin/members/:id` | Hard delete. 409 (with `communities`) while it manages an active community; 400 on your own account. Frees the email; its tokens stop working at once |
+
 
 ---
 

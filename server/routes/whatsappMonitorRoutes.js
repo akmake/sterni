@@ -36,7 +36,7 @@ router.post('/connect', async (req, res) => {
     res.json({ ok: true, ...getMonitorStatus() });
 });
 
-// ── ניתוק ומחיקת session ──
+// Explicit unlink: QR needed; preserve local auth until a new pairing is requested.
 router.post('/logout', async (req, res) => {
     const result = await logoutMonitor();
     res.json(result);

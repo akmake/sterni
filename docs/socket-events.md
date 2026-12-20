@@ -19,7 +19,7 @@
 | `projects:changed` | `{ projectId, action, title?, body?, url? }` | Same for projects. Listened in `ProjectsPage.jsx` → refetch, and `AssignmentAlerts.jsx` → banner. |
 | `assignments:changed` | `{ kind: 'task'\|'project' }` | To the **creator** (`user:<createdBy>`) on create / owner seen / task toggled / deleted / text edited via `PATCH /api/wa-view/tasks/:id` (`taskController.js`, `projectController.js` seen). Listened in `WaViewerPage.jsx` (chat view only — `?view=tasks` has no socket) → reload `/wa-view/assignments`. |
 | `wa-view:changed` | `{ at }` | `whatsappMonitorService.js` (`emitToAdmins`) on any new live message / patch. Rooms `wa-viewers` + `admins`. Listened in `WaViewerPage.jsx` → pull `changedSince`. Carries no content. |
-| `wa-monitor:status` | `{ state: 'connected'\|'connecting'\|'disconnected', user?, hasQr? }` | `whatsappMonitorService.js` on connection changes. Emitted to the `admins` room. Listened in `WhatsAppMonitorPage.jsx`. |
+| `wa-monitor:status` | `{ state: 'connected'\|'connecting'\|'disconnected'\|'requires_qr', user?, reconnectAttempts, hasQr }` | `whatsappMonitorService.js` on connection changes. Emitted to the `admins` room. Listened in `WhatsAppMonitorPage.jsx`. |
 
 ## Client → Server Events
 

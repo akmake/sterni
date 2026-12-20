@@ -21,6 +21,8 @@
 ### WhatsApp Monitor (mirror panel) — "וואצפ ווב" פנימי
 - Page: `client/src/pages/WhatsAppMonitorPage.jsx` — route `/admin/whatsapp-monitor` (**admin only**)
 - Server service: `server/services/whatsappMonitorService.js` — **חיבור Baileys שני ונפרד** מ-`whatsappService.js`
+- Monitor recovery: transient disconnects retry without an attempt limit (jitter included in the five-minute ceiling). A five-minute watchdog checks the transport; Baileys 515 reconnects immediately and clears the failure count. The monitor falls back to the last successful protocol lookup, or the installed Baileys default on cold start.
+- A logout or unsolicited QR sets `requires_qr` in `/api/whatsapp-monitor/status` and `/qr`, records it under `server/storage/wa-monitor-state/`, and stops automatic reconnects. The admin panel shows that a QR scan is needed. Only an explicit admin connect action starts pairing and archives previous auth under the private, untracked state directory. Preserve both `server/auth_info_monitor/` and `server/storage/wa-monitor-state/` across deployments. No email is sent.
 - Server routes: `server/routes/whatsappMonitorRoutes.js` (prefix `/api/whatsapp-monitor`, admin only)
 - Models: `server/models/WhatsAppMessage.js`, `server/models/WhatsAppChat.js`, `server/models/WhatsAppMonitorSettings.js`
 - Viewer: `client/src/pages/WaViewerPage.jsx` — `/wa-view` (מחוץ ל-Layout), צפייה בלבד בשיחה עם איש הקשר שבמעקב; API `server/routes/waViewRoutes.js` (`/api/wa-view`). גישה: role `wa-viewer` (חסום מכל שאר המערכת) או admin. רכיב בועה משותף: `client/src/components/whatsapp/WaMessageBubble.jsx`

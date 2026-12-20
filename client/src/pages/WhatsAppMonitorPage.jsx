@@ -64,7 +64,11 @@ function ConnectPanel({ status, qr, onRefresh, onConnect }) {
                 </div>
             ) : (
                 <>
-                    <p className="text-gray-600">החיבור אינו פעיל. לחץ כדי להתחיל ולקבל קוד QR.</p>
+                    {status === 'requires_qr' ? (
+                        <p role="alert" className="font-semibold text-amber-800">החיבור דורש סריקת QR מחדש.</p>
+                    ) : (
+                        <p className="text-gray-600">החיבור אינו פעיל. לחץ כדי להתחבר.</p>
+                    )}
                     <button onClick={onConnect}
                         className="px-6 py-2 bg-green-500 text-white rounded-lg hover:bg-green-600 font-semibold">
                         התחבר
@@ -311,6 +315,8 @@ export default function WhatsAppMonitorPage() {
         };
         const onStatus = (s) => {
             setStatus(s.state);
+            if (s.hasQr) refreshStatus();
+            else setQr(null);
             if (s.state === 'connected') loadChats();
         };
 
@@ -322,7 +328,7 @@ export default function WhatsAppMonitorPage() {
             socket.off('wa-monitor:update', onUpdate);
             socket.off('wa-monitor:status', onStatus);
         };
-    }, [loadChats]);
+    }, [loadChats, refreshStatus]);
 
     const handleConnect = async () => {
         try { await api.post('/whatsapp-monitor/connect'); } catch (_) { /* ignore */ }
@@ -332,7 +338,7 @@ export default function WhatsAppMonitorPage() {
     const handleLogout = async () => {
         if (!window.confirm('לנתק את חיבור הוואצפ? יידרש QR חדש בחיבור הבא.')) return;
         try { await api.post('/whatsapp-monitor/logout'); } catch (_) { /* ignore */ }
-        setStatus('disconnected');
+        refreshStatus();
         setChats([]);
         setMessages([]);
         setActiveJid(null);

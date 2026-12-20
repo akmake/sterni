@@ -1,6 +1,7 @@
 import makeWASocket, {
     useMultiFileAuthState,
     DisconnectReason,
+    DEFAULT_CONNECTION_CONFIG,
     downloadMediaMessage,
     fetchLatestBaileysVersion,
     makeCacheableSignalKeyStore,
@@ -16,10 +17,10 @@ import makeWASocket, {
     isJidNewsletter,
     BufferJSON,
 } from '@whiskeysockets/baileys';
-import { Boom } from '@hapi/boom';
 import pino from 'pino';
 import QRCode from 'qrcode';
 import fs from 'fs';
+import { randomUUID } from 'node:crypto';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import NodeCache from 'node-cache';
@@ -39,6 +40,8 @@ import { pushToUser } from './assignmentNotifier.js';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const AUTH_FOLDER = path.join(__dirname, '../auth_info_monitor');
+const STATE_DIR = path.join(__dirname, '../storage/wa-monitor-state');
+const QR_REQUIRED_FILE = path.join(STATE_DIR, 'requires-qr');
 // מדיה נשמרת מחוץ ל-/uploads (שמוגש סטטית וללא auth) — רק דרך route מאובטח
 const MEDIA_DIR = path.join(__dirname, '../storage/wa-monitor');
 // קבצים גדולים מזה לא מורדים אוטומטית (אפשר בדיעבד דרך fetchMediaForMessage)
@@ -51,15 +54,25 @@ const silentLogger = pino({ level: 'silent' });
 // ============================================================
 
 let sock = null;
-let connectionState = 'disconnected'; // 'connected' | 'connecting' | 'disconnected'
+let connectionState = 'disconnected';
 let currentQRDataURL = null;
 let reconnectLock = false;
 let reconnectAttempts = 0;
 let ioRef = null;
 // כל חיבור חדש מקבל מספר דור — אירועים מסוקט ישן מתעלמים מהם
 let generation = 0;
-const MAX_RECONNECT_ATTEMPTS = 15;
 const BASE_RECONNECT_DELAY = 3000;
+const MAX_RECONNECT_DELAY = 5 * 60_000;
+const WATCHDOG_INTERVAL = 5 * 60_000;
+const CONNECT_STALE_AFTER = 2 * 60_000;
+const VERSION_TIMEOUT = 8_000;
+let reconnectTimer = null;
+let watchdogTimer = null;
+let connectStartedAt = 0;
+let requiresQr = false;
+let pairing = false;
+let credentialWrites = Promise.resolve();
+let lastVersion = DEFAULT_CONNECTION_CONFIG.version;
 
 // מונע עיבוד כפול של אותה הודעה בזמן אמת
 const msgCache = new NodeCache({ stdTTL: 300, checkperiod: 60 });
@@ -675,21 +688,94 @@ const handleContacts = async (contacts) => {
 // ===  RECONNECT  ===
 // ============================================================
 
-const getReconnectDelay = () => {
-    const exp = BASE_RECONNECT_DELAY * Math.pow(2, reconnectAttempts);
-    const delay = Math.min(exp, 5 * 60 * 1000);
-    return delay + delay * Math.random() * 0.5;
+const publishStatus = () => emitToAdmins('wa-monitor:status', {
+    ...getMonitorStatus(),
+    hasQr: Boolean(currentQRDataURL),
+});
+
+const cancelReconnect = () => {
+    if (reconnectTimer) clearTimeout(reconnectTimer);
+    reconnectTimer = null;
 };
 
-const scheduleReconnect = (reason) => {
-    if (reconnectAttempts >= MAX_RECONNECT_ATTEMPTS) {
-        console.error(`🚫 [WA-Monitor] עצירה אחרי ${reconnectAttempts} ניסיונות reconnect`);
-        connectionState = 'disconnected';
-        return;
+const retireSocket = () => {
+    const previous = sock;
+    sock = null;
+    ++generation;
+    try { previous?.end?.(undefined); } catch (_) { /* already closed */ }
+};
+
+const markQrRequired = (reason, { retire = true } = {}) => {
+    cancelReconnect();
+    if (retire) retireSocket();
+    else {
+        sock = null;
+        ++generation;
     }
-    const delay = getReconnectDelay();
-    console.log(`🔄 [WA-Monitor] reconnect #${reconnectAttempts + 1} בעוד ${Math.round(delay / 1000)}ש (${reason})`);
-    setTimeout(() => connectMonitor(), delay);
+    reconnectLock = false;
+    requiresQr = true;
+    pairing = false;
+    reconnectAttempts = 0;
+    currentQRDataURL = null;
+    connectionState = 'requires_qr';
+    console.error(`[WA-Monitor] REQUIRES QR (${reason}); automatic reconnect paused. Auth retained.`);
+    try {
+        fs.mkdirSync(STATE_DIR, { recursive: true, mode: 0o700 });
+        fs.writeFileSync(QR_REQUIRED_FILE, `${reason}\n`, { mode: 0o600 });
+    } catch (err) {
+        console.error(`[WA-Monitor] Unable to persist QR-required status: ${err.code || 'unknown'}`);
+    }
+    publishStatus();
+};
+
+const scheduleReconnect = (reason, { immediate = false } = {}) => {
+    if (reconnectTimer || (requiresQr && !pairing)) return;
+    const nominal = BASE_RECONNECT_DELAY * 2 ** Math.min(Math.max(reconnectAttempts - 1, 0), 7);
+    const delay = immediate ? 0 : Math.min(MAX_RECONNECT_DELAY, nominal * (1 + Math.random() * 0.5));
+    console.log(`[WA-Monitor] reconnect in ${Math.round(delay / 1000)}s (${reason}, failures=${reconnectAttempts})`);
+    reconnectTimer = setTimeout(() => {
+        reconnectTimer = null;
+        void connectMonitor();
+    }, delay);
+    reconnectTimer.unref?.();
+};
+
+const startWatchdog = () => {
+    if (watchdogTimer) return;
+    watchdogTimer = setInterval(() => {
+        if (reconnectLock || reconnectTimer || (requiresQr && !pairing)) return;
+        if (connectionState === 'connected' && sock?.ws?.isOpen) return;
+        if (connectionState === 'connecting' && Date.now() - connectStartedAt < CONNECT_STALE_AFTER) return;
+        if (pairing) {
+            markQrRequired('pairing_timed_out');
+            return;
+        }
+        console.warn('[WA-Monitor] watchdog detected an inactive socket; reconnecting');
+        connectionState = 'disconnected';
+        void connectMonitor();
+    }, WATCHDOG_INTERVAL);
+    watchdogTimer.unref?.();
+};
+
+const getVersion = async () => {
+    let timeout;
+    try {
+        const result = await Promise.race([
+            fetchLatestBaileysVersion(),
+            new Promise((_, reject) => {
+                timeout = setTimeout(() => reject(new Error('version lookup timeout')), VERSION_TIMEOUT);
+                timeout.unref?.();
+            }),
+        ]);
+        if (!result?.isLatest || !Array.isArray(result.version) || result.version.length !== 3
+            || !result.version.every(Number.isSafeInteger)) throw new Error('latest version unavailable');
+        lastVersion = result.version;
+    } catch (_) {
+        console.warn(`[WA-Monitor] version lookup unavailable; using ${lastVersion.join('.')}`);
+    } finally {
+        clearTimeout(timeout);
+    }
+    return lastVersion;
 };
 
 // ============================================================
@@ -701,22 +787,43 @@ const scheduleReconnect = (reason) => {
  * @param {boolean} [opts.manual]  לחיצה על "התחבר" בפאנל — מאפס ספירת ניסיונות
  */
 export const connectMonitor = async ({ manual = false } = {}) => {
-    if (reconnectLock) return;
-    if (sock && connectionState === 'connected') return; // כבר מחובר — לא פותחים סוקט שני
+    if (process.env.WA_MONITOR_ENABLED === 'false' && !manual) return;
+    startWatchdog();
+    if (reconnectLock || (sock && connectionState === 'connecting')) return;
+    if (sock && connectionState === 'connected' && sock.ws?.isOpen) return;
+    if (!pairing && fs.existsSync(QR_REQUIRED_FILE)) requiresQr = true;
+    if (requiresQr && !manual && !pairing) {
+        connectionState = 'requires_qr';
+        publishStatus();
+        return;
+    }
+    cancelReconnect();
     reconnectLock = true;
     connectionState = 'connecting';
+    currentQRDataURL = null;
+    connectStartedAt = Date.now();
     if (manual) reconnectAttempts = 0;
-
-    // סוגרים סוקט קודם (אם יש) — האירועים שלו יתעלמו בזכות מספר הדור
-    const myGen = ++generation;
-    try { sock?.end?.(undefined); } catch (_) { /* ok */ }
+    publishStatus();
+    retireSocket();
+    const myGen = generation;
+    const stale = () => myGen !== generation;
 
     try {
-        if (!fs.existsSync(AUTH_FOLDER)) fs.mkdirSync(AUTH_FOLDER, { recursive: true });
-
+        await credentialWrites;
+        if (stale()) return;
+        // Only an admin's explicit pairing action replaces the active directory.
+        // Keep the old credentials in private storage rather than deleting them.
+        if (requiresQr && manual && !pairing) {
+            fs.mkdirSync(STATE_DIR, { recursive: true, mode: 0o700 });
+            if (fs.existsSync(AUTH_FOLDER)) fs.renameSync(AUTH_FOLDER, path.join(STATE_DIR, `previous-auth-${randomUUID()}`));
+            pairing = true;
+        }
+        fs.mkdirSync(AUTH_FOLDER, { recursive: true, mode: 0o700 });
         const { state, saveCreds } = await useMultiFileAuthState(AUTH_FOLDER);
-        const { version } = await fetchLatestBaileysVersion();
-        console.log(`📱 [WA-Monitor] מתחבר (פרוטוקול v${version.join('.')})`);
+        if (stale()) return;
+        const version = await getVersion();
+        if (stale()) return;
+        console.log(`[WA-Monitor] connecting (protocol v${version.join('.')})`);
 
         const s = makeWASocket({
             auth: {
@@ -738,49 +845,58 @@ export const connectMonitor = async ({ manual = false } = {}) => {
             getMessage: async () => undefined,
         });
         sock = s;
-        const stale = () => myGen !== generation;
+        s.ev.on('creds.update', () => {
+            if (stale()) return;
+            credentialWrites = credentialWrites.then(() => saveCreds()).catch((err) => {
+                console.error(`[WA-Monitor] Could not save credentials: ${err.code || 'unknown'}`);
+            });
+        });
 
-        s.ev.on('creds.update', saveCreds);
-
-        // ─── CONNECTION STATE ───
         s.ev.on('connection.update', (update) => {
             if (stale()) return;
             const { connection, lastDisconnect, qr } = update;
 
+            if (connection === 'close') {
+                const error = lastDisconnect?.error;
+                const statusCode = error?.output?.statusCode ?? error?.statusCode;
+                console.log(`[WA-Monitor] disconnected status=${statusCode ?? 'unknown'}`);
+                if (statusCode === DisconnectReason.loggedOut) return markQrRequired('logged_out');
+                if (pairing && statusCode !== DisconnectReason.restartRequired) return markQrRequired('pairing_interrupted');
+                retireSocket();
+                reconnectLock = false;
+                currentQRDataURL = null;
+                connectionState = 'disconnected';
+                const restartRequired = statusCode === DisconnectReason.restartRequired;
+                reconnectAttempts = restartRequired ? 0 : reconnectAttempts + 1;
+                publishStatus();
+                scheduleReconnect(`close_${statusCode ?? 'unknown'}`, { immediate: restartRequired });
+                return;
+            }
+
             if (qr) {
-                QRCode.toDataURL(qr, { width: 300, margin: 2 })
-                    .then(dataURL => { currentQRDataURL = dataURL; connectionState = 'connecting'; })
-                    .catch(() => {});
-                emitToAdmins('wa-monitor:status', { state: 'connecting', hasQr: true });
+                if (!pairing && !manual) return markQrRequired('upstream_requested_qr');
+                pairing = true;
+                connectStartedAt = Date.now();
+                QRCode.toDataURL(qr, { width: 300, margin: 2 }).then((dataURL) => {
+                    if (stale() || connectionState !== 'connecting') return;
+                    currentQRDataURL = dataURL;
+                    publishStatus();
+                }).catch(() => {});
             }
 
             if (connection === 'open') {
-                console.log('✅ [WA-Monitor] מחובר!');
+                console.log('[WA-Monitor] connected');
+                cancelReconnect();
                 connectionState = 'connected';
                 currentQRDataURL = null;
                 reconnectAttempts = 0;
-                emitToAdmins('wa-monitor:status', { state: 'connected', user: s.user?.id || null });
-                primeTrackedLids().catch(() => {});
-            }
-
-            if (connection === 'close') {
-                connectionState = 'disconnected';
-                const error = lastDisconnect?.error;
-                const statusCode = (error instanceof Boom) ? error.output?.statusCode : error?.output?.statusCode;
-                const isLoggedOut = statusCode === DisconnectReason.loggedOut;
-                console.log(`🔌 [WA-Monitor] נסגר | status=${statusCode} loggedOut=${isLoggedOut}`);
-                emitToAdmins('wa-monitor:status', { state: 'disconnected' });
-
-                if (isLoggedOut) {
-                    try { fs.rmSync(AUTH_FOLDER, { recursive: true, force: true }); } catch (_) { /* ok */ }
-                    reconnectAttempts = 0;
-                    reconnectLock = false;
-                    scheduleReconnect('logged_out');
-                } else {
-                    reconnectAttempts++;
-                    reconnectLock = false;
-                    scheduleReconnect(`close_${statusCode}`);
+                requiresQr = false;
+                pairing = false;
+                try { fs.rmSync(QR_REQUIRED_FILE, { force: true }); } catch (err) {
+                    console.error(`[WA-Monitor] Unable to clear QR-required status: ${err.code || 'unknown'}`);
                 }
+                publishStatus();
+                primeTrackedLids().catch(() => {});
             }
         });
 
@@ -818,24 +934,27 @@ export const connectMonitor = async ({ manual = false } = {}) => {
 
         reconnectLock = false;
     } catch (err) {
-        console.error('❌ [WA-Monitor] שגיאת חיבור:', err.message);
+        if (stale()) return;
+        console.error('[WA-Monitor] connection setup failed:', err.message);
+        if (requiresQr || pairing) return markQrRequired('pairing_setup_failed');
         connectionState = 'disconnected';
         reconnectLock = false;
         reconnectAttempts++;
+        publishStatus();
         scheduleReconnect('connection_error');
     }
 };
 
-/** ניתוק + מחיקת session (יידרש QR חדש בחיבור הבא; לא מתחבר מחדש אוטומטית) */
+/** Explicit upstream unlink; preserve local auth until an admin starts pairing again. */
 export const logoutMonitor = async () => {
-    generation++; // מנתק את מאזיני הסוקט הנוכחי — בלי reconnect אוטומטי
-    try { await sock?.logout(); } catch (_) { /* ok */ }
-    try { sock?.end?.(undefined); } catch (_) { /* ok */ }
-    sock = null;
-    connectionState = 'disconnected';
-    currentQRDataURL = null;
-    reconnectLock = false;
-    try { fs.rmSync(AUTH_FOLDER, { recursive: true, force: true }); } catch (_) { /* ok */ }
+    const previous = sock;
+    markQrRequired('manual_logout', { retire: false });
+    reconnectLock = true;
+    try { await previous?.logout(); } catch (_) { /* connection already gone */ }
+    finally {
+        try { previous?.end?.(undefined); } catch (_) { /* already closed */ }
+        reconnectLock = false;
+    }
     return { ok: true };
 };
 

@@ -30,6 +30,7 @@ import WhatsAppChat from '../models/WhatsAppChat.js';
 import WhatsAppMonitorSettings from '../models/WhatsAppMonitorSettings.js';
 import User from '../models/userModel.js';
 import { pushToUser } from './assignmentNotifier.js';
+import { installLegacyOfflineCatchup } from './waMonitorOfflineCatchup.js';
 
 // ============================================================
 // ===  CONFIG / PATHS  ===
@@ -48,6 +49,43 @@ const MEDIA_DIR = path.join(__dirname, '../storage/wa-monitor');
 const AUTO_DOWNLOAD_MAX_BYTES = 100 * 1024 * 1024;
 
 const silentLogger = pino({ level: 'silent' });
+const baileysPackageVersion = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.resolve('@whiskeysockets/baileys')), 'utf8')).version;
+
+// Only fixed stage labels, counters and timestamps. Do not pass library objects to the logger.
+const emptydiag = () => Object.create(null);
+let waDiag = emptydiag();
+function countWa(stage, timestamp) {
+    const entry = waDiag[stage] ??= { count: 0 };
+    entry.count++;
+    const sec = Number(timestamp);
+    if (Number.isSafeInteger(sec) && sec > 0 && sec <= 4102444800) {
+        entry.latestSender = Math.max(entry.latestSender || 0, sec);
+    }
+}
+setInterval(() => {
+    if (!Object.keys(waDiag).length) return;
+    console.log('[WA-Ingest-Meta]', JSON.stringify({ at: new Date().toISOString(), stages: waDiag }));
+    waDiag = emptydiag();
+}, 15_000).unref();
+const waBaileysLogger = pino({ level: 'info', hooks: { logMethod(args) {
+    // Convert these known Baileys logs to fixed counters; discard all original data.
+    const label = args.find((value) => typeof value === 'string');
+    const labels = new Map([
+        ['stream errored out', 'streamError'],
+        ['error in handling message', 'receiveError'],
+        ['PreKey error detected, uploading and retrying', 'retryRequired'],
+        ['Failed to handle retry, attempting basic retry', 'retryError'],
+        ['Connection is now AwaitingInitialSync, buffering events', 'waitInitialSync'],
+        ['Transitioned to Syncing state', 'startInitialSync'],
+        ['App state sync complete, transitioning to Online state and flushing buffer', 'finishInitialSync'],
+        ['Timeout in AwaitingInitialSync, forcing state to Online and flushing buffer', 'timeoutInitialSync'],
+    ]);
+    if (labels.has(label)) countWa(labels.get(label));
+    if (typeof label === 'string') {
+        const match = /^handled (\d{1,8}) offline messages\/notifications$/.exec(label);
+        if (match) console.log('[WA-Ingest-Meta]', JSON.stringify({ at: new Date().toISOString(), offlineComplete: Number(match[1]) }));
+    }
+} } });
 
 // ============================================================
 // ===  STATE  ===
@@ -536,15 +574,15 @@ const handleReaction = async (rm, fromMe) => {
  */
 const storeMessage = async (m, { live, notify = false }) => {
     try {
-        if (!m?.message || !m.key?.id) return;
+        if (!m?.message || !m.key?.id) { countWa('noDecodedMessage', m?.messageTimestamp); return; }
 
         const ident = await resolveChat(m.key);
-        if (!ident) return;
-        if (!(await shouldStore(ident))) return;
+        if (!ident) { countWa('notDirectChat', m.messageTimestamp); return; }
+        if (!(await shouldStore(ident))) { countWa('notTracked', m.messageTimestamp); return; }
 
         const content = normalizeMessageContent(m.message);
         const ctype = getContentType(content);
-        if (!ctype || IGNORED_TYPES.has(ctype)) return;
+        if (!ctype || IGNORED_TYPES.has(ctype)) { countWa('ignoredContentType', m.messageTimestamp); return; }
 
         const fromMe = !!m.key.fromMe;
 
@@ -555,12 +593,12 @@ const storeMessage = async (m, { live, notify = false }) => {
 
         // מניעת כפל-עיבוד בזמן אמת (Baileys שולח לפעמים פעמיים)
         if (live) {
-            if (msgCache.get(messageId)) return;
+            if (msgCache.get(messageId)) { countWa('recentDuplicate', m.messageTimestamp); return; }
             msgCache.set(messageId, true);
         }
 
         const parsed = parseContent(content);
-        if (!parsed) return;
+        if (!parsed) { countWa('unsupportedContentType', m.messageTimestamp); return; }
 
         const senderName = fromMe ? '' : (m.pushName || m.verifiedBizName || '');
         const tsSeconds = Number(m.messageTimestamp) || Math.floor(Date.now() / 1000);
@@ -594,6 +632,7 @@ const storeMessage = async (m, { live, notify = false }) => {
             { upsert: true }
         );
         const isNew = res.upsertedCount > 0;
+        countWa(isNew ? 'inserted' : 'existing', m.messageTimestamp);
         if (!isNew) return;
 
         // ── עדכון סיכום השיחה ──
@@ -636,7 +675,8 @@ const storeMessage = async (m, { live, notify = false }) => {
             }
         }
     } catch (err) {
-        console.error('❌ [WA-Monitor] שגיאה בשמירת הודעה:', err.message);
+        countWa('ingestError', m?.messageTimestamp);
+        console.error('❌ [WA-Monitor] שגיאה בשמירת הודעה:', /^[A-Za-z]{1,40}$/.test(err?.name) ? err.name : 'Error');
     }
 };
 
@@ -832,7 +872,7 @@ export const connectMonitor = async ({ manual = false } = {}) => {
             },
             version,
             printQRInTerminal: false,
-            logger: silentLogger,
+            logger: waBaileysLogger,
             browser: ['Sterni Monitor', 'Chrome', '1.0.0'],
             defaultQueryTimeoutMs: 60_000,
             keepAliveIntervalMs: 30_000,
@@ -845,6 +885,7 @@ export const connectMonitor = async ({ manual = false } = {}) => {
             getMessage: async () => undefined,
         });
         sock = s;
+        if (baileysPackageVersion === '7.0.0-rc.9') installLegacyOfflineCatchup(s, { count: countWa, stale });
         s.ev.on('creds.update', () => {
             if (stale()) return;
             credentialWrites = credentialWrites.then(() => saveCreds()).catch((err) => {
@@ -860,6 +901,13 @@ export const connectMonitor = async ({ manual = false } = {}) => {
                 const error = lastDisconnect?.error;
                 const statusCode = error?.output?.statusCode ?? error?.statusCode;
                 console.log(`[WA-Monitor] disconnected status=${statusCode ?? 'unknown'}`);
+                const detail = typeof error?.message === 'string' ? error.message : '';
+                const reason = detail === 'Connection Failure' ? 'connectionFailure'
+                    : detail === 'Stream Errored (ack)' ? 'streamMissingAck'
+                    : detail.startsWith('Stream Errored') ? 'streamError'
+                    : detail === 'Connection Closed' ? 'connectionClosed'
+                    : detail === 'Connection Lost' ? 'connectionLost' : 'other';
+                console.log('[WA-Ingest-Meta]', JSON.stringify({ at: new Date().toISOString(), disconnect: reason, status: Number(statusCode) || null }));
                 if (statusCode === DisconnectReason.loggedOut) return markQrRequired('logged_out');
                 if (pairing && statusCode !== DisconnectReason.restartRequired) return markQrRequired('pairing_interrupted');
                 retireSocket();
@@ -902,8 +950,22 @@ export const connectMonitor = async ({ manual = false } = {}) => {
 
         // ─── LIVE MESSAGES (שני הכיוונים) ───
         // notify = הודעה חדשה; append = הודעות שנשלחו ממכשיר אחר / הגיעו בזמן ניתוק — גם הן חיות
+        s.ws.on('CB:message', (node) => {
+            if (!stale()) countWa(node?.attrs?.offline ? 'frameOffline' : 'frameLive', node?.attrs?.t);
+        });
+        s.ws.on('CB:ib,,offline_preview', (node) => {
+            if (stale()) return;
+            const attrs = Array.isArray(node?.content) ? node.content.find((child) => child?.tag === 'offline_preview')?.attrs : null;
+            const totals = {};
+            for (const k of ['count', 'message', 'notification', 'receipt', 'status']) {
+                const value = attrs?.[k];
+                if (typeof value === 'string' && /^\d{1,8}$/.test(value)) totals[k] = Number(value);
+            }
+            console.log('[WA-Ingest-Meta]', JSON.stringify({ at: new Date().toISOString(), offlinePreview: totals }));
+        });
         s.ev.on('messages.upsert', async ({ messages, type }) => {
             if (stale()) return;
+            for (const m of messages) countWa(type === 'notify' ? 'upsertNotify' : 'upsertAppend', m?.messageTimestamp);
             for (const m of messages) {
                 await storeMessage(m, { live: true, notify: type === 'notify' });
             }
@@ -915,6 +977,7 @@ export const connectMonitor = async ({ manual = false } = {}) => {
             if (contacts?.length) await handleContacts(contacts);
             if (!messages?.length) return;
             console.log(`📚 [WA-Monitor] סנכרון היסטוריה: ${messages.length} הודעות`);
+            for (const m of messages) countWa('history', m?.messageTimestamp);
             for (const m of messages) {
                 await storeMessage(m, { live: false });
             }

@@ -16,6 +16,7 @@ const sockets = [];
 let latest = { isLatest: false, version: [9, 9, 9] };
 const saved = [];
 mock.module('fs', { defaultExport: {
+    readFileSync: fs.readFileSync,
     existsSync: (p) => fs.existsSync(redirect(p)),
     mkdirSync: (p, opts) => fs.mkdirSync(redirect(p), opts),
     writeFileSync: (p, value, opts) => fs.writeFileSync(redirect(p), value, opts),
@@ -24,7 +25,7 @@ mock.module('fs', { defaultExport: {
 } });
 mock.module('@whiskeysockets/baileys', {
     defaultExport: ({ version }) => {
-        const socket = { version, ev: new EventEmitter(), ws: { isOpen: true }, end() { this.ws.isOpen = false; } };
+        const socket = { version, ev: new EventEmitter(), ws: Object.assign(new EventEmitter(), { isOpen: true }), end() { this.ws.isOpen = false; } };
         sockets.push(socket);
         return socket;
     },

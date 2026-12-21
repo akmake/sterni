@@ -1,5 +1,5 @@
 import { io } from 'socket.io-client';
-import api from './api';
+import api from './api.js';
 
 let socket = null;
 let refreshingAuth = false;
@@ -40,7 +40,7 @@ export const connectSocket = () => {
     return socket;
   }
 
-  const url = import.meta.env.VITE_API_URL
+  const url = import.meta.env?.VITE_API_URL
     ? import.meta.env.VITE_API_URL.replace('/api', '')
     : '';
 
@@ -63,7 +63,11 @@ export const connectSocket = () => {
 
   socket.on('connect_error', (err) => {
     console.warn('Socket connection error:', err.message);
-    if (/token/i.test(err.message || '')) refreshAndReconnect();
+    // The handshake can beat the initial REST token refresh and have no access
+    // cookie at all. Socket.IO does not retry a rejected namespace by itself.
+    if (/^(authentication required|invalid token)$/i.test(err.message || '')) {
+      refreshAndReconnect();
+    }
   });
 
   hookVisibility();

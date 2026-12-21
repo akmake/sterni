@@ -30,6 +30,8 @@
 ---
 
 ## CORS
+If the JWT cookie is missing or invalid at handshake, the client reuses the existing HTTP refresh endpoint and reconnects the socket. A transport failure is not an auth failure.
+
 Socket.IO CORS matches `CLIENT_URL` env var (or `http://localhost:5173`).
 
 ## Adding new events
